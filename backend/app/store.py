@@ -1,27 +1,22 @@
-"""Simulated shop: sample orders, finished actions and the thread list.
+"""Simulated shop: sample orders, finished actions and the thread list, in Neon.
 
-No real money or email is involved. The tables are in Neon when CHECKPOINTER=postgres, and in a
-local SQLite file otherwise. Both run the same SQL, except for the placeholder and the row lock.
+No real money or email is involved.
 """
 
 import json
-import sqlite3
-from collections.abc import Iterator
-from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-from app.config import settings
 from app.db import get_pool
 
 SCHEMA = [
-    """CREATE TABLE IF NOT EXISTS {p}orders (
+    """CREATE TABLE IF NOT EXISTS desk_orders (
       order_id TEXT PRIMARY KEY, customer TEXT, email TEXT, item TEXT, total DOUBLE PRECISION,
       refunded DOUBLE PRECISION DEFAULT 0, status TEXT, ordered_on TEXT, delivered_on TEXT)""",
-    """CREATE TABLE IF NOT EXISTS {p}actions (
+    """CREATE TABLE IF NOT EXISTS desk_actions (
       action_id TEXT PRIMARY KEY, tool TEXT, args TEXT, result TEXT, done_at TEXT)""",
-    """CREATE TABLE IF NOT EXISTS {p}threads (
-      thread_id TEXT PRIMARY KEY, title TEXT, backend TEXT, created_at TEXT)""",
+    """CREATE TABLE IF NOT EXISTS desk_threads (
+      thread_id TEXT PRIMARY KEY, title TEXT, created_at TEXT)""",
 ]
 
 # order_id, customer, email, item, total, status, ordered days ago, delivered days ago
@@ -38,88 +33,48 @@ class ActionError(Exception):
     """The shop's rules do not allow this action."""
 
 
-class _Db:
-    """One transaction. "{p}" becomes the table prefix, and "?" the database's placeholder."""
-
-    def __init__(self, conn, postgres: bool):
-        self._conn = conn
-        self._postgres = postgres
-        # locks the order row until the transaction ends; SQLite has locked everything already
-        self.for_update = " FOR UPDATE" if postgres else ""
-
-    def run(self, sql: str, params: tuple = ()) -> Any:
-        sql = sql.replace("{p}", settings.table_prefix if self._postgres else "")
-        return self._conn.execute(sql.replace("?", "%s") if self._postgres else sql, params)
-
-    def rows(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
-        return [dict(r) for r in self.run(sql, params).fetchall()]
-
-    def row(self, sql: str, params: tuple = ()) -> dict[str, Any] | None:
-        found = self.rows(sql, params)
-        return found[0] if found else None
-
-
-@contextmanager
-def _transaction() -> Iterator[_Db]:
-    """Commit at the end, or undo everything if an error is raised."""
-    if settings.checkpointer == "postgres":
-        with get_pool().connection() as conn, conn.transaction():
-            yield _Db(conn, postgres=True)
-        return
-    with closing(sqlite3.connect(settings.store_path, timeout=10, isolation_level=None)) as conn:
-        conn.row_factory = sqlite3.Row
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            yield _Db(conn, postgres=False)
-            conn.execute("COMMIT")
-        except BaseException:
-            conn.execute("ROLLBACK")
-            raise
-
-
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
 
 
-def _add_samples(db: _Db) -> None:
+def _add_samples(conn) -> None:
     today = date.today()
-    for oid, name, email, item, total, status, ordered, delivered in SAMPLE:
-        db.run(
-            "INSERT INTO {p}orders VALUES (?,?,?,?,?,0,?,?,?) ON CONFLICT DO NOTHING",
-            (
-                oid, name, email, item, total, status,
-                str(today - timedelta(days=ordered)),
-                str(today - timedelta(days=delivered)) if delivered is not None else None,
-            ),
+    rows = [
+        (
+            oid, name, email, item, total, status,
+            str(today - timedelta(days=ordered)),
+            str(today - timedelta(days=delivered)) if delivered is not None else None,
         )
+        for oid, name, email, item, total, status, ordered, delivered in SAMPLE
+    ]
+    sql = "INSERT INTO desk_orders VALUES (%s,%s,%s,%s,%s,0,%s,%s,%s) ON CONFLICT DO NOTHING"
+    conn.cursor().executemany(sql, rows)
 
 
 def init_store() -> None:
-    with _transaction() as db:
+    with get_pool().connection() as conn, conn.transaction():
         for statement in SCHEMA:
-            db.run(statement)
-        _add_samples(db)
+            conn.execute(statement)
+        _add_samples(conn)
 
 
 def reset_orders() -> None:
     """Restore the sample orders, with fresh dates. Threads and finished actions stay."""
-    with _transaction() as db:
-        db.run("DELETE FROM {p}orders")
-        _add_samples(db)
+    with get_pool().connection() as conn, conn.transaction():
+        conn.execute("DELETE FROM desk_orders")
+        _add_samples(conn)
 
 
 def get_order(order_id: str) -> dict[str, Any] | None:
-    with _transaction() as db:
-        return db.row("SELECT * FROM {p}orders WHERE order_id = ?", (order_id.upper(),))
+    with get_pool().connection() as conn:
+        return conn.execute("SELECT * FROM desk_orders WHERE order_id = %s", (order_id.upper(),)).fetchone()
 
 
 def find_orders(customer: str = "") -> list[dict[str, Any]]:
     like = f"%{customer.strip().lower()}%"
-    with _transaction() as db:
-        return db.rows(
-            "SELECT * FROM {p}orders WHERE LOWER(customer) LIKE ? OR LOWER(email) LIKE ? ORDER BY order_id",
-            (like, like),
-        )
+    sql = "SELECT * FROM desk_orders WHERE LOWER(customer) LIKE %s OR LOWER(email) LIKE %s ORDER BY order_id"
+    with get_pool().connection() as conn:
+        return conn.execute(sql, (like, like)).fetchall()
 
 
 def check_action(tool: str, args: dict[str, Any], order: dict[str, Any] | None) -> None:
@@ -143,26 +98,26 @@ def run_action(action_id: str, tool: str, args: dict[str, Any]) -> tuple[str, bo
     action_id again returns the first result and changes nothing.
     """
     oid = args["order_id"]
-    with _transaction() as db:
+    with get_pool().connection() as conn, conn.transaction():
         # lock the order first, so two runs of the same action can't both pass the check below
-        order = db.row("SELECT * FROM {p}orders WHERE order_id = ?" + db.for_update, (oid,))
-        done = db.row("SELECT result FROM {p}actions WHERE action_id = ?", (action_id,))
+        order = conn.execute("SELECT * FROM desk_orders WHERE order_id = %s FOR UPDATE", (oid,)).fetchone()
+        done = conn.execute("SELECT result FROM desk_actions WHERE action_id = %s", (action_id,)).fetchone()
         if done:
             return done["result"], True
         check_action(tool, args, order)
         if tool == "issue_refund":
             refunded = round(order["refunded"] + args["amount"], 2)
-            db.run("UPDATE {p}orders SET refunded = ? WHERE order_id = ?", (refunded, oid))
+            conn.execute("UPDATE desk_orders SET refunded = %s WHERE order_id = %s", (refunded, oid))
             result = f"Refunded ${args['amount']:.2f} on {oid}."
         elif tool == "cancel_order":
-            db.run("UPDATE {p}orders SET status = 'cancelled', refunded = total WHERE order_id = ?", (oid,))
+            conn.execute("UPDATE desk_orders SET status = 'cancelled', refunded = total WHERE order_id = %s", (oid,))
             result = f"Cancelled {oid} and released the payment of ${order['total']:.2f}."
         elif tool == "send_email":
             result = f"Email '{args['subject']}' sent to {order['email']} (simulated)."
         else:
             raise ActionError(f"Unknown tool {tool}.")
-        db.run(
-            "INSERT INTO {p}actions (action_id, tool, args, result, done_at) VALUES (?,?,?,?,?)",
+        conn.execute(
+            "INSERT INTO desk_actions (action_id, tool, args, result, done_at) VALUES (%s,%s,%s,%s,%s)",
             (action_id, tool, json.dumps(args), result, _now()),
         )
         return result, False
@@ -171,20 +126,12 @@ def run_action(action_id: str, tool: str, args: dict[str, Any]) -> tuple[str, bo
 # --- thread list shown in the sidebar -------------------------------------------
 
 
-def add_thread(thread_id: str, title: str, backend: str) -> None:
-    with _transaction() as db:
-        db.run(
-            "INSERT INTO {p}threads (thread_id, title, backend, created_at) VALUES (?,?,?,?)",
-            (thread_id, title, backend, _now()),
-        )
+def add_thread(thread_id: str, title: str) -> None:
+    sql = "INSERT INTO desk_threads (thread_id, title, created_at) VALUES (%s,%s,%s)"
+    with get_pool().connection() as conn:
+        conn.execute(sql, (thread_id, title, _now()))
 
 
-def list_threads(backend: str) -> list[dict[str, Any]]:
-    with _transaction() as db:
-        return db.rows("SELECT * FROM {p}threads WHERE backend = ? ORDER BY created_at DESC", (backend,))
-
-
-def thread_exists(thread_id: str, backend: str) -> bool:
-    with _transaction() as db:
-        sql = "SELECT thread_id FROM {p}threads WHERE thread_id = ? AND backend = ?"
-        return db.row(sql, (thread_id, backend)) is not None
+def list_threads() -> list[dict[str, Any]]:
+    with get_pool().connection() as conn:
+        return conn.execute("SELECT * FROM desk_threads ORDER BY created_at DESC").fetchall()
